@@ -1398,6 +1398,26 @@ if (_fileListEl) {
 }
 
 // ---- Selection system ----
+// ★ 选中真相机：用户看得见的 `.selected` = 唯一真相，selectedItem / selectedItems 只是它的缓存。
+//   旧实现把两者当两份真值——列表后台重建（watcher 刷新）时机器态被清零，而 reloadCurrentDir 只把
+//   `.selected` 类补了回来（注释写着「保留选中」）→ 行看着是选中的、机器以为没选中 → 按 d / Shift+Delete
+//   直接撞上 `if (!selectedItem) return;` 静默无效（用户报障「删不动文件」，而文件根本没被占用）。
+//   三件套：① 全选/区间选只认用户真正看得见的行 ② 重建后复原选中必须连机器态一起复原
+//   ③ 任何动作前按 DOM 回读一次（qqqRoamSyncSelection）——只复原外观的漏网写法再也造不出假选中。
+function _roamSelOfEl(el) {
+	if (!el || !el.dataset || el.dataset.name === '..') return null;
+	return { type: el.dataset.type, path: el.dataset.path, name: el.dataset.name };
+}
+// 可见行 = 未被筛选框隐藏的行（隐藏行用户看不见，绝不能因 Ctrl+A / 区间选被卷进删除）
+function _roamVisibleItems() {
+	var all = document.querySelectorAll('#fileList .file-item');
+	var out = [];
+	for (var i = 0; i < all.length; i++) {
+		if (all[i].style.display === 'none') continue;
+		out.push(all[i]);
+	}
+	return out;
+}
 function cancelSelection() {
 	var prev = document.querySelectorAll('#fileList .file-item.selected');
 	prev.forEach(function(el) { el.classList.remove('selected'); });
@@ -1407,7 +1427,7 @@ function cancelSelection() {
 }
 function selectAllFiles() {
 	cancelSelection();
-	var all = document.querySelectorAll('#fileList .file-item');
+	var all = _roamVisibleItems();
 	selectedItems = [];
 	for (var i = 0; i < all.length; i++) {
 		var el = all[i];
@@ -1431,9 +1451,10 @@ function selectFileItem(fileItem, shiftKey) {
 		lastSelectedItem = fileItem;
 	} else {
 		// Shift range select — save lastSelectedItem before clearing selection
+		// ★ 区间只在可见行上算：筛选框隐藏了中间若干行时，按含隐藏行的全表切片 = 选中用户看不见的文件
 		var _last = lastSelectedItem;
 		cancelSelection();
-		var all = Array.from(document.querySelectorAll('#fileList .file-item'));
+		var all = _roamVisibleItems();
 		var si = all.indexOf(_last), ei = all.indexOf(fileItem);
 		if (si === -1 || ei === -1) { selectFileItem(fileItem, false); return; }
 		var start = Math.min(si, ei), end = Math.max(si, ei);
@@ -1452,6 +1473,44 @@ function findItemByPath(p) {
 	var all = document.querySelectorAll('#fileList .file-item');
 	for (var i = 0; i < all.length; i++) { if (all[i].dataset.path === p) return all[i]; }
 	return null;
+}
+
+// 机器态 ← DOM（收编唯一入口；只在机器态为空时执行，常路零开销）
+function _roamSelFromDom() {
+	var els = document.querySelectorAll('#fileList .file-item.selected');
+	selectedItems = [];
+	selectedItem = null;
+	lastSelectedItem = null;
+	for (var i = 0; i < els.length; i++) {
+		var s = _roamSelOfEl(els[i]);
+		if (!s) continue;
+		selectedItems.push(s);
+		selectedItem = s;
+		lastSelectedItem = els[i];
+	}
+	return selectedItem;
+}
+// 动作前回读（唯一入口）：机器态与界面不允许分家；返回当前选中项（无选中 = null）
+function qqqRoamSyncSelection() {
+	if (selectedItem && selectedItems.length) return selectedItem;
+	return _roamSelFromDom();
+}
+// 列表重建后的选中复原（唯一入口）：外观 + 机器态同批复原——禁只补 .selected 类（那就成了假选中）
+function _roamApplySelection(paths, lastPath) {
+	var keep = [], pick = null, lastEl = null;
+	for (var i = 0; i < (paths || []).length; i++) {
+		var el = findItemByPath(paths[i]);
+		if (!el) continue;
+		el.classList.add('selected');
+		var s = _roamSelOfEl(el);
+		if (!s) continue;
+		keep.push(s);
+		if (paths[i] === lastPath) { pick = s; lastEl = el; }
+	}
+	selectedItems = keep;
+	selectedItem = pick || (keep.length ? keep[keep.length - 1] : null);
+	lastSelectedItem = lastEl || (selectedItem ? findItemByPath(selectedItem.path) : null);
+	if (!keep.length) cancelSelection();
 }
 
 // ---- Inline rename -------
@@ -1608,19 +1667,13 @@ function reloadCurrentDir() {
 	if (!currentPath) return;
 	var selPaths = selectedItems.map(function(s) { return s.path; });
 	var lastPath = lastSelectedItem ? lastSelectedItem.dataset.path : null;
-	loadFileList(currentPath);
-	// Restore selection after DOM update (defer)
-	setTimeout(function() {
-		var restored = false, newLast = null;
-		selPaths.forEach(function(sp) {
-			var el = findItemByPath(sp);
-			if (el) { el.classList.add('selected'); restored = true; }
-			if (sp === lastPath && el) newLast = el;
-		});
-		if (restored) {
-			if (newLast) lastSelectedItem = newLast;
-		} else { cancelSelection(); }
-	}, 50);
+	var seq0 = _loadListSeq;
+	// ★ 等列表真换入再复原（旧实现固定 setTimeout 50ms：大目录/慢盘时列表还没换 → 复原落空）
+	//   复原内容 = 外观 + 机器态（详 _roamApplySelection）
+	Promise.resolve(loadFileList(currentPath)).then(function () {
+		if (_loadListSeq !== seq0 + 1) return;   // 期间已有更新的加载接管 → 本次复原作废（禁覆盖新目录）
+		_roamApplySelection(selPaths, lastPath);
+	});
 }
 
 // ---- Context menu ----
@@ -2082,11 +2135,12 @@ function performDeleteAction(item) {
 		var el = findItemByPath(t.path);
 		if (el) { el.style.opacity = '0.5'; el.style.pointerEvents = 'none'; }
 	});
+	// ★ 删除在途期立即清选中（DOM + 机器态同批）：否则新加的「DOM 真相机」会把刚发出的删除目标
+	//   又回读成选中项（连按两下 d = 对同一文件发起第二次删除）
+	cancelSelection();
 	// ★ 删除到系统回收站（q3 原语义：无确认弹窗、有提示音，可还原）
 	//   fs.trashItem（系统回收站/废纸篓）；旧壳层未重启 → 回退历史行为 fs.remove（能力探测见 _roamShellHasTrash）
 	_roamDelete(targets, { permanent: false });
-	if (selectedItems.length > 1) { selectedItem = null; selectedItems = []; }
-	else selectedItem = null;
 }
 function performEditAction(item) {
 	if (!item) return;

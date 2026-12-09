@@ -394,6 +394,10 @@ async function updateDriveDisplay() {
 		if (window.__qqqOvOpen) return;   // 悬浮预览层打开：Roam 快捷键整体让路
 		if (isInputActive()) return;
 		var k = (e.key || '').toLowerCase();
+		// ★ 选中真相机回读（唯一入口 qqqRoamSyncSelection）：列表后台重建只留下 DOM 高亮时机器态会为空
+		//   → 旧实现下一切选中相关快捷键（d / Shift+Delete / Ctrl+C / z / w…）静默无反应。
+		//   先按用户看得见的选中态对齐，再分派。
+		if (typeof qqqRoamSyncSelection === 'function') qqqRoamSyncSelection();
 
 		// ★ M8.2: Ctrl+C → write CF_HDROP to clipboard (files, not just text paths)
 		if ((e.ctrlKey || e.metaKey) && k === 'c') {

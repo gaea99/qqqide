@@ -793,15 +793,29 @@ export function registerFsIpc(cacheStore?: CacheStore): void {
         }
     });
 
+    // ★ Windows 韧性：杀软/索引器/刚从别处写入的文件常抛 EBUSY/EPERM/EACCES（瞬时占用），
+    //   旧实现一次不成即判死 → 用户看到「删不动」，而资源管理器隔一秒再试就能删。
+    //   处置：只读属性先摘（Windows 上 chmod 就只改只读位），再 60/150/300ms 退避重试；
+    //   ENOENT（本来就不在）仍视为成功（删除幂等）。禁递归重试（每次重试都是一次新的真实删除）。
     ipcMain.handle('qqqide:fs:remove', async (_e, p: string) => {
-        try {
-            const s = await fs.promises.stat(p);
-            if (s.isDirectory()) await fs.promises.rm(p, { recursive: true, force: true });
-            else await fs.promises.unlink(p);
-        } catch (e: any) {
-            if (e && e.code !== 'ENOENT') throw e;
+        const _delays = [60, 150, 300];
+        for (let attempt = 0; ; attempt++) {
+            try {
+                const s = await fs.promises.stat(p);
+                if (s.isDirectory()) await fs.promises.rm(p, { recursive: true, force: true });
+                else await fs.promises.unlink(p);
+                return true;
+            } catch (e: any) {
+                const code = e && e.code;
+                if (code === 'ENOENT') return true;
+                const transient = code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'ENOTEMPTY';
+                if (!transient || attempt >= _delays.length) throw e;
+                if (code === 'EPERM' || code === 'EACCES') {
+                    try { await fs.promises.chmod(p, 0o666); } catch { /* 只读摘不掉也照常重试 */ }
+                }
+                await new Promise((r) => setTimeout(r, _delays[attempt]));
+            }
         }
-        return true;
     });
 
     // ★ 删除到回收站（2026-09-19）：roam 'd' 键语义 = 删除到系统回收站（q3 原语义，无确认可还原）。
